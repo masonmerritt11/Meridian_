@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from meridian.backtest import engine as bt
+from meridian.backtest.fees import FALLBACK_RATE, fee_rates
 from meridian.core.util import jsonable, utcnow
 from meridian.db.models import (
     BtCandle,
@@ -23,6 +24,7 @@ from meridian.db.models import (
 )
 from meridian.marketdata import service as md
 from meridian.marketdata.coinbase import ReadOnlyPublicClient
+from meridian.risk import service as risk_svc
 from meridian.workers.base import BaseWorker, RunContext, WorkerContext, WorkerOutput, WorkerSpec
 from meridian.workers.indicators import TrendParams
 
@@ -30,6 +32,7 @@ from meridian.workers.indicators import TrendParams
 SPOT_PROXIES = {"BTC": "BTC-USD", "ETH": "ETH-USD", "XRP": "XRP-USD", "GOLD": "PAXG-USD"}
 CONTRACT_ASSETS = ("SILVER", "OIL")  # no long spot proxy: each futures contract is tested on its own history
 TREND_WORKER = "trend.signal_analyst"
+ENTRY_GRACE = timedelta(minutes=5)
 
 
 class CandleSource(Protocol):
@@ -79,10 +82,12 @@ def live_trend_config(s: Session) -> tuple[TrendParams, int, dict[str, Any]]:
 def load_series(s: Session) -> list[bt.Series]:
     rows = s.execute(select(BtCandle).order_by(BtCandle.product, BtCandle.ts)).scalars()
     by: dict[str, bt.Series] = {}
+    fees = fee_rates(s)
     for r in rows:
         ser = by.get(r.product)
         if ser is None:
-            ser = by[r.product] = bt.Series(r.asset, r.product, [], [], [], [], [])
+            ser = by[r.product] = bt.Series(r.asset, r.product, [], [], [], [], [],
+                                               fee=fees.get(r.asset, FALLBACK_RATE))
         ser.ts.append(r.ts)
         ser.o.append(float(r.open)); ser.h.append(float(r.high)); ser.l.append(float(r.low)); ser.c.append(float(r.close))  # noqa: E702
     return [x for x in by.values() if len(x.c) >= 300]
@@ -195,7 +200,7 @@ class BtStrategyLab(BaseWorker):
         ranked = sorted(verdicts, key=lambda v: -(v.var_test.total_r - v.base_test.total_r))
         s.add(BtRun(config_version=ver, config=jsonable(cfg), result=jsonable({
             "cutoff": res["cutoff"], "start": res["start"], "end": res["end"], "baseline": res["baseline"], "coverage": coverage,
-            "tested": len(verdicts), "passed": len(passed),
+            "costs": {"slippage_atr": bt.COST_ATR, "fee_rates": {x.asset: x.fee for x in series}}, "tested": len(verdicts), "passed": len(passed),
             "variants": [_verdict_json(v, False) for v in ranked]})))
         now = utcnow()
         keys = {bt.key(v.overrides): v for v in passed}
@@ -238,11 +243,15 @@ class BtTradeTester(BaseWorker):
 
     def run(self, s: Session, rc: RunContext) -> TesterOutput:
         gran = self.ctx.settings.candle_granularity
+        fees = fee_rates(s)
+        cfg = risk_svc.active_config(s)
+        exit_days = int((cfg.config if cfg else {}).get("min_days_to_expiry", 3))
+        now = utcnow()
         n = 0
         memos = s.execute(select(CommitteeMemo).order_by(CommitteeMemo.created_at)).scalars()
         for m in memos:
             row = s.get(RecSim, m.id)
-            if row is not None and row.done:
+            if row is not None and row.done and (row.result or {}).get("rules") == bt.RULES:
                 continue
             t = (m.memo or {}).get("trade") or {}
             case = s.get(ResearchCase, m.case_id)
@@ -252,12 +261,19 @@ class BtTradeTester(BaseWorker):
                 continue
             if case is None:
                 continue
-            bars = [(float(b.high), float(b.low), float(b.close))
-                    for b in md.load_candles(s, case.instrument_id, gran, limit=2000) if b.ts >= m.created_at]
-            res = bt.paper_test(case.direction, entry, stop, target, bars)
+            # The committee normally answers within a minute of the hourly close, so the bar that just opened is the entry
+            # bar. A later re-review (portfolio change) enters at the next bar instead.
+            hour = m.created_at.replace(minute=0, second=0, microsecond=0)
+            start = hour if m.created_at - hour <= ENTRY_GRACE else hour + timedelta(hours=1)
+            inst = s.get(Instrument, case.instrument_id)
+            end = inst.contract_expiry - timedelta(days=exit_days) if inst and inst.contract_expiry else None
+            closed = end is not None and now >= end  # MERIDIAN advises leaving a contract this long before it expires
+            bars = [(float(b.open), float(b.high), float(b.low), float(b.close))
+                    for b in md.load_candles(s, case.instrument_id, gran, limit=2000) if b.ts >= start and (end is None or b.ts < end)]
+            res = bt.paper_test(case.direction, entry, stop, target, bars, fees.get(case.asset, FALLBACK_RATE), closed)
             done = res["status"] == "NOT_FILLED" or (
                 res.get("outcome") in ("STOP", "TARGET", "TIME") and
-                (res.get("exit_bar") is None or len(bars) - res["exit_bar"] > bt.FOLLOW_BARS or utcnow() - m.created_at > timedelta(days=20)))
+                (closed or len(bars) - res["exit_bar"] > bt.FOLLOW_BARS or now - m.created_at > timedelta(days=20)))
             if row is None:
                 row = RecSim(memo_id=m.id, case_id=case.id, asset=case.asset, direction=case.direction, decision=m.recommendation,
                              made_at=m.created_at, entry=Decimal(str(entry)), stop=Decimal(str(stop)), target=Decimal(str(target)),
@@ -272,8 +288,27 @@ class BtTradeTester(BaseWorker):
 
 
 # ------------------------------------------------------------------ summaries for the API
+def unique_ideas(rows: list[RecSim]) -> list[tuple[RecSim, int]]:
+    """One row per idea (case), newest first, with how many times it was reviewed. A case is re-reviewed whenever the
+    portfolio changes, but it is still one trade: the first RECOMMEND counts, or the first review if never recommended."""
+    by: dict[Any, list[RecSim]] = {}
+    for r in sorted(rows, key=lambda r: r.made_at):
+        by.setdefault(r.case_id, []).append(r)
+    picked = [(next((r for r in rs if r.decision == "RECOMMEND"), rs[0]), len(rs)) for rs in by.values()]
+    return sorted(picked, key=lambda x: x[0].made_at, reverse=True)
+
+
+def _current_cell(p: TrendParams) -> str:
+    want = p.target_atr / p.stop_atr
+    return f"s1.0_t{min((t for t in bt.TARGET_MULTS if t is not None), key=lambda t: abs(t - want))}"
+
+
 def rec_summary(s: Session) -> dict[str, Any]:
-    rows = list(s.execute(select(RecSim).order_by(RecSim.made_at.desc())).scalars())
+    every = list(s.execute(select(RecSim)).scalars())
+    ideas = unique_ideas(every)
+    rows = [r for r, _ in ideas]
+    reviews = {r.memo_id: n for r, n in ideas}
+    params, _, _ = live_trend_config(s)
     groups: dict[str, Any] = {}
     for dec in ("RECOMMEND", "BLOCKED", "REJECT", "DEFER"):
         xs = [r for r in rows if r.decision == dec]
@@ -285,7 +320,8 @@ def rec_summary(s: Session) -> dict[str, Any]:
                        "winners": sum(1 for x in rs if x > 0), "losers": sum(1 for x in rs if x <= 0),
                        "targets": sum(1 for r in resolved if r.outcome == "TARGET"), "stops": sum(1 for r in resolved if r.outcome == "STOP"),
                        "win_rate": (sum(1 for x in rs if x > 0) / len(rs)) if rs else None,
-                       "avg_r": (sum(rs) / len(rs)) if rs else None, "total_r": sum(rs), "usd_at_70": sum(rs) * 70}
+                       "avg_r": (sum(rs) / len(rs)) if rs else None, "total_r": sum(rs), "usd_at_70": sum(rs) * 70,
+                       "fees_r": sum(float(r.result.get("fee_r") or 0) for r in resolved)}
     recs = [r for r in rows if r.decision == "RECOMMEND" and r.status == "FILLED"]
     stops = [r for r in recs if r.outcome == "STOP"]
     tgts = [r for r in recs if r.outcome == "TARGET"]
@@ -293,7 +329,7 @@ def rec_summary(s: Session) -> dict[str, Any]:
             "stopped_then_target": sum(1 for r in stops if r.result.get("stopped_then_target")),
             "losers_avg_best_r_before_stop": (sum(r.result.get("mfe_r", 0) for r in stops) / len(stops)) if stops else None,
             "targets": len(tgts),
-            "after_target_avg_extra_r": (sum(max(r.result.get("after_exit_best_r", 0) - float(r.r or 0), 0) for r in tgts) / len(tgts)) if tgts else None}
+            "after_target_avg_extra_r": (sum(max(r.result.get("after_exit_best_r", 0) - float(r.result.get("r_gross") or 0), 0) for r in tgts) / len(tgts)) if tgts else None}
     grid: dict[str, dict[str, Any]] = {}
     for r in recs:
         for k, v in (r.result.get("alternatives") or {}).items():
@@ -303,11 +339,12 @@ def rec_summary(s: Session) -> dict[str, Any]:
                 g["total_r"] += v
     for g in grid.values():
         g["avg_r"] = g["total_r"] / g["n"] if g["n"] else None
-    return jsonable({"groups": groups, "diagnostics": diag, "alternatives": grid,
+    return jsonable({"reviews_total": len(every), "ideas_total": len(rows), "current_cell": _current_cell(params), "groups": groups, "diagnostics": diag, "alternatives": grid,
                      "rows": [{"memo_id": r.memo_id, "case_id": r.case_id, "asset": r.asset, "direction": r.direction, "decision": r.decision,
                                "made_at": r.made_at, "entry": r.entry, "stop": r.stop, "target": r.target, "status": r.status,
                                "outcome": r.outcome, "r": r.r, "mfe_r": r.result.get("mfe_r"), "mae_r": r.result.get("mae_r"),
-                               "stopped_then_target": r.result.get("stopped_then_target"), "note": r.result.get("note")}
+                               "stopped_then_target": r.result.get("stopped_then_target"), "note": r.result.get("note"),
+                               "fill_price": r.result.get("fill_price"), "fee_r": r.result.get("fee_r"), "reviews": reviews[r.memo_id]}
                               for r in rows[:300]]})
 
 

@@ -124,7 +124,7 @@ function StrategyBacktest({ d }: { d: any }) {
           <Stat label="Profit factor" value={b.all.profit_factor ? Number(b.all.profit_factor).toFixed(2) : "—"} sub="gross wins ÷ gross losses" />
         </div>
         {curve.length > 1 ? <Sparkline points={curve} height={170} /> : <Empty>No completed trades.</Empty>}
-        <p className="notice">Cumulative result in R (1R = the $70 at risk). Entry at the next hour's open, the live stop and target, one position per asset, 0.1 ATR per trade for slippage and fees. If a bar touches both stop and target, the stop is counted.</p>
+        <p className="notice">Cumulative result in R (1R = the $70 at risk). Entry at the next hour's open, the live stop and target, one position per asset, 0.1 ATR per trade for slippage, plus the Coinbase fees this account actually pays. If a bar touches both stop and target, the stop is counted.</p>
       </Card>
       <Card title="By asset" span={6}>
         <table><thead><tr><th>Asset</th><th>Trades</th><th>Win rate</th><th>Avg</th><th>Total</th></tr></thead>
@@ -154,18 +154,18 @@ function RecResults() {
   const g = d.groups.RECOMMEND, dg = d.diagnostics;
   const counter = ["BLOCKED", "REJECT", "DEFER"].map((k) => [k, d.groups[k]] as const).filter(([, v]) => v.total > 0);
   const cell = (k: string) => d.alternatives[k];
-  const cur = "s1.0_t1.5";
+  const cur = d.current_cell ?? "s1.0_t2.0";
   return (
     <div className="grid">
       <Card title="Every recommendation, tested as if you placed it" span={12}>
         <div className="stats">
-          <Stat label="Recommendations" value={g.total} sub={`${g.filled} reached the entry · ${g.not_filled} never did · ${g.pending} too new`} />
+          <Stat label="Recommendations" value={g.total} sub={`${g.filled} entered · ${g.not_filled} gone before entry · ${g.pending} too new`} />
           <Stat label="Winners / losers" value={`${g.winners} / ${g.losers}`} sub={`${g.targets} hit target · ${g.stops} hit stop · ${g.open} still open`} />
           <Stat label="Win rate" value={P(g.win_rate)} />
           <Stat label="Average per trade" value={R(g.avg_r)} tone={g.avg_r === null ? undefined : Number(g.avg_r) > 0 ? "ok" : "bad"} sub={D(g.avg_r)} />
-          <Stat label="Total if all were taken" value={R(g.total_r, 1)} sub={usd(g.usd_at_70)} tone={Number(g.total_r) > 0 ? "ok" : Number(g.total_r) < 0 ? "bad" : undefined} />
+          <Stat label="Total if all were taken" value={R(g.total_r, 1)} sub={`${usd(g.usd_at_70)} · after ${R(g.fees_r, 1)} in fees`} tone={Number(g.total_r) > 0 ? "ok" : Number(g.total_r) < 0 ? "bad" : undefined} />
         </div>
-        <p className="notice">Filled if price traded at the entry within 12 hours of the recommendation. Then the recommended stop and target apply, with the stop counted first if one hour touched both. Results are in R; 1R = $70.</p>
+        <p className="notice">Each idea counts once, however often it was re-reviewed ({d.reviews_total} reviews, {d.ideas_total} ideas). Entered at the market when it arrived, unless price was already past the stop or halfway to the target. The recommended stop and target apply, with the stop counted first if one hour touched both. Your real Coinbase fees are taken off. Results are in R; 1R = $70. The total assumes room for every trade; a small account can't hold them all.</p>
       </Card>
       <Card title="Is the stop or target hurting us?" span={6}>
         <ul className="list">
@@ -189,7 +189,7 @@ function RecResults() {
             return <td key={t} className="num" style={{ outline: `s${s}_t${t}` === cur ? "1px solid var(--accent)" : undefined, color: v === null || v === undefined ? undefined : v > 0 ? "var(--ok)" : "var(--bad)" }}
               title={`${c?.n ?? 0} trades`}>{v === null || v === undefined ? "—" : R(v)}</td>;
           })}</tr>))}</tbody></table>
-        <p className="notice">Average result per trade, in R of each version's own risk, so every cell is sized to the same $70. The outlined cell is today's setting (stop 2×ATR, target 3×ATR = 1.5R). Small samples mislead: the Strategy Lab tab tests the same ideas on years of data.</p>
+        <p className="notice">Average result per trade, in R of each version's own risk, so every cell is sized to the same $70. The outlined cell is closest to today's setting. Small samples mislead: the Strategy Lab tab tests the same ideas on years of data.</p>
       </Card>
       <Card title="Each recommendation" span={12}>
         {!d.rows.length ? <Empty>No recommendations yet.</Empty> : (
@@ -197,7 +197,7 @@ function RecResults() {
             <tbody>{d.rows.map((r: any) => (<tr key={r.memo_id} title={r.note ?? ""}>
               <td>{fmtTime(r.made_at)}</td><td><Badge v={r.decision} /></td>
               <td><Badge v={r.direction} /> {r.asset}</td><td className="num">{Number(r.entry)} / {Number(r.stop)} / {Number(r.target)}</td>
-              <td>{r.status !== "FILLED" ? <span className="notice">{r.status === "NOT_FILLED" ? "never reached entry" : "waiting"}</span>
+              <td>{r.status !== "FILLED" ? <span className="notice">{r.status === "NOT_FILLED" ? "gone before entry" : "waiting"}</span>
                 : <><Badge v={r.outcome} /> <b className="num" style={{ color: Number(r.r) > 0 ? "var(--ok)" : Number(r.r) < 0 ? "var(--bad)" : undefined }}>{r.r === null ? "" : `${R(r.r)} ${D(r.r)}`}</b></>}</td>
               <td className="num">{r.mfe_r === null || r.mfe_r === undefined ? "—" : `${R(r.mfe_r)} / ${R(-r.mae_r)}`} {r.stopped_then_target && <span className="notice">· later hit target</span>}</td>
               <td><a href={`/lab/?id=${r.case_id}`}>Open</a></td></tr>))}</tbody></table>)}

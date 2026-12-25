@@ -9,7 +9,8 @@ Replays MERIDIAN's live trend strategy bar by bar on hourly history, with the SA
   * one position per asset at a time (the live one-position-per-asset rule);
   * exit at the stop or target; if one bar touches both, the STOP is assumed first (conservative);
   * otherwise exit at the close after max_hold bars (10 days);
-  * costs: cost_atr x ATR per round trip (slippage + fees), charged in R.
+  * costs, charged in R: slippage of cost_atr x ATR per round trip, plus the asset's real round-trip fee
+    (Series.fee, a fraction of notional; see backtest/fees.py).
 
 Results are in R (multiples of the dollars at risk). At MERIDIAN's sizing 1R = $70.
 
@@ -42,6 +43,7 @@ class Series:
     h: list[float]
     l: list[float]  # noqa: E741
     c: list[float]
+    fee: float = 0.0  # round-trip fee as a fraction of notional
 
 
 @dataclass
@@ -159,7 +161,7 @@ def simulate(ser: Series, sigs: list[Sig], p: TrendParams, cost_atr: float = COS
                 break
             exit_px, outcome, k_exit = ser.c[last], "TIME", last
         gross = ((exit_px - entry) if long else (entry - exit_px)) / risk
-        r = gross - cost_atr * sg.atr / risk
+        r = gross - (cost_atr * sg.atr + ser.fee * (entry + exit_px) / 2) / risk
         trades.append(Trade(ser.asset, ser.product, sg.direction, ser.ts[sg.i], ser.ts[j], ser.ts[k_exit], entry, stop, target,
                             exit_px, outcome, r, k_exit - j + 1, mfe, min(mae, 1.0) if outcome == "STOP" else mae))
         busy_until = k_exit
@@ -363,80 +365,98 @@ def lab(series: list[Series], base: TrendParams, extra: list[tuple[str, dict[str
 # ------------------------------------------------------------------ recommendation paper-testing
 STOP_MULTS = (0.5, 0.75, 1.0, 1.5, 2.0)
 TARGET_MULTS: tuple[float | None, ...] = (0.5, 1.0, 1.5, 2.0, 3.0, None)  # None = no target, exit after 48 bars
-FILL_BARS = 12        # a recommendation is live for 12 hours
 FOLLOW_BARS = 120     # look 5 days past the exit for "what happened next"
+RULES = 2             # bump when the paper-test rules change: finished rows are then tested again
+MISSED_FRACTION = 0.5  # the live system retires an idea once price is halfway to the target
+
+Bar = tuple[float, float, float, float]  # (open, high, low, close)
 
 
-def _walk(direction: str, entry: float, stop: float, target: float | None, bars: list[tuple[float, float, float]],
-          max_hold: int) -> tuple[str, float | None, int | None, float, float]:
-    """bars = [(high, low, close)] starting with the fill bar. Returns outcome, R, exit index, MFE R, MAE R."""
+def _walk(direction: str, entry: float, stop: float, target: float | None, bars: list[Bar], max_hold: int, risk: float,
+          fee_rate: float = 0.0, closed: bool = False) -> tuple[str, float | None, float | None, int | None, float, float]:
+    """bars start with the entry bar. Returns outcome, net R, gross R, exit index, MFE R, MAE R.
+    R is measured against `risk`, the planned risk the position was sized to. closed=True: no more bars will come
+    (the contract is at its exit date), so an unresolved trade is closed at the last price."""
     long = direction == "LONG"
-    risk = abs(entry - stop)
-    if risk <= 0:
-        return "INVALID", None, None, 0.0, 0.0
     mfe = mae = 0.0
-    for k, (hi, lo, cl) in enumerate(bars[: max_hold + 1]):
+
+    def out(outcome: str, px: float, k: int) -> tuple[str, float, float, int, float, float]:
+        gross = ((px - entry) if long else (entry - px)) / risk
+        return outcome, gross - fee_rate * (entry + px) / 2 / risk, gross, k, mfe, mae
+
+    for k, (_, hi, lo, _c) in enumerate(bars[: max_hold + 1]):
         mfe = max(mfe, ((hi - entry) if long else (entry - lo)) / risk)
         mae = max(mae, ((entry - lo) if long else (hi - entry)) / risk)
         if (long and lo <= stop) or (not long and hi >= stop):
-            return "STOP", -1.0, k, mfe, 1.0
+            mae = abs(entry - stop) / risk
+            return out("STOP", stop, k)
         if target is not None and ((long and hi >= target) or (not long and lo <= target)):
-            return "TARGET", abs(target - entry) / risk, k, mfe, mae
+            return out("TARGET", target, k)
     if len(bars) > max_hold:
-        cl = bars[max_hold][2]
-        return "TIME", ((cl - entry) if long else (entry - cl)) / risk, max_hold, mfe, mae
-    return "OPEN", None, None, mfe, mae
+        return out("TIME", bars[max_hold][3], max_hold)
+    if closed and bars:
+        return out("TIME", bars[-1][3], len(bars) - 1)
+    return "OPEN", None, None, None, mfe, mae
 
 
-def _breakeven(direction: str, entry: float, stop: float, target: float, bars: list[tuple[float, float, float]]) -> float | None:
-    """Same trade, but the stop moves to the entry price once it is 1R in profit (a stop-out after that is 0R)."""
+def _breakeven(direction: str, entry: float, stop: float, target: float, bars: list[Bar], risk: float,
+               fee_rate: float = 0.0, closed: bool = False) -> float | None:
+    """Same trade, but the stop moves to the fill price once it is 1R in profit (a stop-out after that costs only fees)."""
     long = direction == "LONG"
-    risk = abs(entry - stop)
-    tr = abs(target - entry) / risk
+
+    def net(px: float) -> float:
+        return (((px - entry) if long else (entry - px)) - fee_rate * (entry + px) / 2) / risk
+
     cur_stop, armed = stop, False
-    for k, (hi, lo, cl) in enumerate(bars[: MAX_HOLD + 1]):
+    for hi, lo in ((b[1], b[2]) for b in bars[: MAX_HOLD + 1]):
         if (long and lo <= cur_stop) or (not long and hi >= cur_stop):
-            return 0.0 if armed else -1.0
+            return net(cur_stop)
         if (long and hi >= target) or (not long and lo <= target):
-            return tr
+            return net(target)
         if not armed and ((hi - entry) if long else (entry - lo)) >= risk:
             armed, cur_stop = True, entry
     if len(bars) > MAX_HOLD:
-        cl = bars[MAX_HOLD][2]
-        return ((cl - entry) if long else (entry - cl)) / risk
-    return None
+        return net(bars[MAX_HOLD][3])
+    return net(bars[-1][3]) if closed and bars else None
 
 
-def paper_test(direction: str, entry: float, stop: float, target: float,
-               bars: list[tuple[float, float, float]]) -> dict[str, Any]:
-    """Test a recommendation as if placed: bars = [(high, low, close)] after it was made (hourly)."""
+def paper_test(direction: str, entry: float, stop: float, target: float, bars: list[Bar], fee_rate: float = 0.0,
+               closed: bool = False) -> dict[str, Any]:
+    """Test a recommendation as if placed at the market when it arrived: filled at the open of the first bar, at the
+    recommended stop and target levels, after fees. Skipped only if price is already past the stop or at least halfway
+    to the target, which is when the live system retires the idea. R = result / planned risk (recommended entry to stop)."""
     long = direction == "LONG"
-    risk0 = abs(entry - stop)
-    fill = next((k for k, (hi, lo, _) in enumerate(bars[:FILL_BARS]) if lo <= entry <= hi), None)
-    if fill is None:
-        if len(bars) < FILL_BARS:
-            return {"status": "PENDING"}
-        last = bars[FILL_BARS - 1][2]
-        moved = ((last - entry) if long else (entry - last)) / risk0 if risk0 else 0.0
-        return {"status": "NOT_FILLED", "moved_r": moved,
-                "note": "price ran in our favour without coming back to the entry" if moved > 0 else "price moved against the idea before entry"}
-    after = bars[fill:]
-    outcome, r, k, mfe, mae = _walk(direction, entry, stop, target, after, MAX_HOLD)
-    res: dict[str, Any] = {"status": "FILLED", "fill_bar": fill, "outcome": outcome, "r": r, "exit_bar": None if k is None else fill + k,
-                           "mfe_r": mfe, "mae_r": mae, "bars": len(after)}
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return {"status": "NOT_FILLED", "rules": RULES, "moved_r": 0.0, "note": "invalid stop"}
+    if not bars:
+        if closed:
+            return {"status": "NOT_FILLED", "rules": RULES, "moved_r": 0.0, "note": "no prices after the recommendation"}
+        return {"status": "PENDING", "rules": RULES}
+    fill = bars[0][0]
+    past_stop = fill <= stop if long else fill >= stop
+    run = (fill - entry) if long else (entry - fill)
+    if past_stop or run >= MISSED_FRACTION * abs(target - entry):
+        return {"status": "NOT_FILLED", "rules": RULES, "moved_r": run / risk,
+                "note": "price was already past the stop" if past_stop else "price had already made half the move"}
+    outcome, r, gross, k, mfe, mae = _walk(direction, fill, stop, target, bars, MAX_HOLD, risk, fee_rate, closed)
+    res: dict[str, Any] = {"status": "FILLED", "rules": RULES, "fill_price": fill, "outcome": outcome, "r": r, "r_gross": gross,
+                           "fee_r": None if r is None or gross is None else gross - r, "exit_bar": k,
+                           "mfe_r": mfe, "mae_r": mae, "bars": len(bars)}
     if k is not None and outcome in ("STOP", "TARGET"):
-        follow = after[k + 1: k + 1 + FOLLOW_BARS]
-        best = max([((hi - entry) if long else (entry - lo)) / risk0 for hi, lo, _ in follow] or [0.0])
-        res["after_exit_best_r"] = best
+        follow = bars[k + 1: k + 1 + FOLLOW_BARS]
+        res["after_exit_best_r"] = max([((hi - fill) if long else (fill - lo)) / risk for _, hi, lo, _c in follow] or [0.0])
         if outcome == "STOP":
-            res["stopped_then_target"] = any((hi >= target) if long else (lo <= target) for hi, lo, _ in follow)
+            res["stopped_then_target"] = any((hi >= target) if long else (lo <= target) for _, hi, lo, _c in follow)
     alts: dict[str, float | None] = {}
     for sm in STOP_MULTS:
-        st = entry - sm * risk0 if long else entry + sm * risk0
+        st = entry - sm * risk if long else entry + sm * risk
+        filled = fill > st if long else fill < st
         for tm in TARGET_MULTS:
-            tg = None if tm is None else (entry + tm * risk0 if long else entry - tm * risk0)
-            o, rr, _, _, _ = _walk(direction, entry, st, tg, after, 48 if tm is None else MAX_HOLD)
-            alts[f"s{sm}_t{tm if tm is not None else 'none'}"] = None if o == "OPEN" else rr
-    alts["breakeven_at_1r"] = _breakeven(direction, entry, stop, target, after)
+            tg = None if tm is None else (entry + tm * risk if long else entry - tm * risk)
+            ok = filled and (tg is None or (fill < tg if long else fill > tg))
+            alts[f"s{sm}_t{tm if tm is not None else 'none'}"] = _walk(
+                direction, fill, st, tg, bars, 48 if tm is None else MAX_HOLD, sm * risk, fee_rate, closed)[1] if ok else None
+    alts["breakeven_at_1r"] = _breakeven(direction, fill, stop, target, bars, risk, fee_rate, closed)
     res["alternatives"] = alts
     return res

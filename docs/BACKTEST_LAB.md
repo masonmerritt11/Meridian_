@@ -10,7 +10,8 @@ Three workers (department "Backtest Lab"):
 
 ## Replay rules
 Signal on a closed hourly bar; entry at the next open; live stop/target levels; skip if the open is already past
-either; one position per asset; stop counted first if a bar touches both; 10-day time exit; 0.1 ATR cost per trade.
+either; one position per asset; stop counted first if a bar touches both; 10-day time exit; 0.1 ATR slippage plus real fees per trade.
+Fees are a share of notional per asset, measured from your closed Coinbase positions (`backtest/fees.py` has defaults).
 Results in R (1R = $70).
 
 ## When is a change proposed?
@@ -21,6 +22,8 @@ Accepting (password) changes `trend.signal_analyst` config (versioned, audited, 
 are superseded and re-tested against the new live version.
 
 ## Recommendation paper-test
-Filled if price trades at the entry within 12 hours. Reports winners/losers, how often stopped trades later reached
+Each idea (case) counts once: the first RECOMMEND, however often it was re-reviewed. Entered at the open of the hour it
+arrived; skipped only if price is already past the stop or halfway to the target. Results are after fees. A trade still
+open when its contract nears expiry is closed at the last price. Changing `engine.RULES` re-tests finished rows. Reports winners/losers, how often stopped trades later reached
 the target, how far losers ran first, how far winners ran past the target, a stop x target grid (each cell sized to
 the same $70), and a move-stop-to-breakeven-at-+1R alternative. Turned-down ideas are tested too.

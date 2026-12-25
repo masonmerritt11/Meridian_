@@ -77,20 +77,53 @@ def test_lab_finds_nothing_on_noise_and_judges_honestly():
             assert v.reasons
 
 
+def test_fees_are_charged_on_every_simulated_trade():
+    ser = _series(seed=8, drift=0.0006)
+    free = bt.run([ser], TrendParams())
+    ser.fee = 0.002
+    paid = bt.run([ser], TrendParams())
+    assert len(free) == len(paid) > 0
+    for a, b in zip(free, paid):
+        want = 0.002 * (a.entry + a.exit) / 2 / abs(a.entry - a.stop)
+        assert abs((a.r - b.r) - want) < 1e-9
+
+
 def test_paper_test_outcomes_and_alternatives():
-    # LONG entry 100, stop 98, target 103 (1.5R)
-    up = [(100.5, 99.5, 100.2)] + [(101 + k * 0.5, 100 + k * 0.5, 100.6 + k * 0.5) for k in range(10)]
+    # LONG entry 100, stop 98, target 103 (1.5R); bars are (open, high, low, close)
+    up = [(100, 100.5, 99.5, 100.2)] + [(100.5, 101 + k * 0.5, 100 + k * 0.5, 100.6 + k * 0.5) for k in range(10)]
     r = bt.paper_test("LONG", 100, 98, 103, up)
     assert r["status"] == "FILLED" and r["outcome"] == "TARGET" and abs(r["r"] - 1.5) < 1e-9
-    down = [(100.2, 99.8, 100)] + [(99.5, 97.5, 97.8)] + [(104, 98.5, 103.5)] * 5
+    down = [(100, 100.2, 99.8, 100), (99.5, 99.5, 97.5, 97.8)] + [(99, 104, 98.5, 103.5)] * 5
     r = bt.paper_test("LONG", 100, 98, 103, down)
     assert r["outcome"] == "STOP" and r["r"] == -1.0 and r["stopped_then_target"] is True
     assert r["alternatives"]["s1.5_t1.5"] is not None  # a wider stop survives that dip
-    never = [(110, 105, 108)] * 12
-    r = bt.paper_test("LONG", 100, 98, 103, never)
-    assert r["status"] == "NOT_FILLED" and r["moved_r"] > 0
-    assert bt.paper_test("LONG", 100, 98, 103, never[:3])["status"] == "PENDING"
+    assert bt.paper_test("LONG", 100, 98, 103, [])["status"] == "PENDING"
     # breakeven: +1R then back to entry -> 0R instead of -1R
-    be = [(100.1, 99.9, 100)] + [(102.2, 100.5, 101.5)] + [(100.5, 97.0, 97.5)]
+    be = [(100, 100.1, 99.9, 100), (100.5, 102.2, 100.5, 101.5), (100.5, 100.5, 97.0, 97.5)]
     r = bt.paper_test("LONG", 100, 98, 103, be)
     assert r["outcome"] == "STOP" and r["alternatives"]["breakeven_at_1r"] == 0.0
+
+
+def test_paper_test_counts_trades_that_go_against_you_at_once():
+    # opens below the entry and never trades back up to it: a real order fills, then stops out
+    r = bt.paper_test("LONG", 100, 98, 104, [(99.5, 99.7, 98.6, 98.8), (98.8, 98.9, 97.5, 97.6)])
+    assert r["status"] == "FILLED" and r["outcome"] == "STOP" and abs(r["r"] + 0.75) < 1e-9
+    r = bt.paper_test("SHORT", 100, 102, 96, [(100.5, 101.4, 100.3, 101.2), (101.2, 102.5, 101.1, 102.4)])
+    assert r["status"] == "FILLED" and r["outcome"] == "STOP" and abs(r["r"] + 0.75) < 1e-9
+
+
+def test_paper_test_skips_only_ideas_the_live_system_retires():
+    assert bt.paper_test("LONG", 100, 98, 104, [(97.9, 99, 97, 98)])["status"] == "NOT_FILLED"
+    r = bt.paper_test("LONG", 100, 98, 104, [(102, 103, 101, 102)])
+    assert r["status"] == "NOT_FILLED" and r["moved_r"] == 1.0
+    assert bt.paper_test("LONG", 100, 98, 104, [(101.9, 102, 101, 102)])["status"] == "FILLED"
+
+
+def test_paper_test_fees_and_contract_end():
+    win = [(100, 104.5, 99.5, 104)]
+    r = bt.paper_test("LONG", 100, 98, 104, win, fee_rate=0.002)
+    assert abs(r["fee_r"] - 0.102) < 1e-9 and abs(r["r"] - (2 - 0.102)) < 1e-9
+    flat = [(100, 100.5, 99.5, 100.4)]
+    assert bt.paper_test("LONG", 100, 98, 104, flat)["outcome"] == "OPEN"
+    r = bt.paper_test("LONG", 100, 98, 104, flat, closed=True)
+    assert r["outcome"] == "TIME" and abs(r["r"] - 0.2) < 1e-9
