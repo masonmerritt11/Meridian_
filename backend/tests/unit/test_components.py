@@ -92,7 +92,9 @@ def _fixture_transport():
 
 def test_coinbase_discovery_resolves_universe():
     p = CoinbasePublicProvider(ReadOnlyPublicClient(transport=_fixture_transport(), rate_per_s=100))
-    specs = {s.asset: s for s in p.discover()}
+    # Pin the clock to the fixture's own date: the fixture's gold and silver contracts expire on
+    # Dec 26, 2026, so with the real clock they fall inside the 3-day roll window and the test breaks.
+    specs = {s.asset: s for s in p.discover(now=datetime(2026, 11, 10, 15, tzinfo=UTC))}
     assert set(specs) == set(ASSETS)
     assert specs["GOLD"].product_type == "FUTURE" and specs["GOLD"].contract_size == Decimal("1")
     assert specs["BTC"].id == "BIP-20DEC30-CDE"  # perpetual-style preferred for crypto

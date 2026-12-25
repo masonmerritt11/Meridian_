@@ -207,8 +207,8 @@ class CoinbasePublicProvider:
                 break
         return out
 
-    def discover(self) -> list[InstrumentSpec]:
-        now = datetime.now(UTC)
+    def discover(self, now: datetime | None = None) -> list[InstrumentSpec]:
+        now = now or datetime.now(UTC)
         products = self._list("FUTURE") + self._list("SPOT")
         by_id = {p.get("product_id"): p for p in products}
         specs: list[InstrumentSpec] = []
